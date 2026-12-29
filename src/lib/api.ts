@@ -13,6 +13,7 @@ import type {
   EntryKind,
   FileEntry,
   LocalListing,
+  LockedConnection,
   MirrorProject,
   NewDownload,
   SessionInfo,
@@ -67,6 +68,10 @@ export const api = {
   ) => invoke<void>('transfer_enqueue', { session, direction, sources, targetFolder, policy }),
   transferPause: (ids: number[]) => invoke<void>('transfer_pause', { ids }),
   transferResume: (ids: number[]) => invoke<void>('transfer_resume', { ids }),
+  transferLocked: (ids: number[]) => invoke<LockedConnection[]>('transfer_locked', { ids }),
+  /** Resolves to `false` if the user has to enter the password. */
+  transferUnlock: (key: string, password: string | null) =>
+    invoke<boolean>('transfer_unlock', { key, password }),
   transferRemove: (ids: number[]) => invoke<void>('transfer_remove', { ids }),
 
   downloadList: () => invoke<DownloadItem[]>('download_list'),

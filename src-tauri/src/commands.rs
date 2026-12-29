@@ -16,7 +16,7 @@ use bytestream_core::{
     remote::{ConnectParams, EntryKind, FileEntry, RemoteClient},
     settings::Settings,
     store,
-    transfer::{Connection, Direction, Source, TransferItem},
+    transfer::{Connection, Direction, LockedConnection, Source, TransferItem},
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -116,10 +116,10 @@ pub async fn session_connect(
     site_id: Option<String>,
 ) -> Result<SessionInfo> {
     let mut params = params;
-    if let Some(site_id) = site_id
+    if let Some(site_id) = &site_id
         && params.password.is_empty()
     {
-        params.password = secrets::load(&site_id).await?.unwrap_or_default();
+        params.password = secrets::load(site_id).await?.unwrap_or_default();
     }
     let params = params.normalized()?;
     let label = match label.trim() {
@@ -150,7 +150,10 @@ pub async fn session_connect(
     };
     engine.events.log(LogLevel::Success, &label, "connected", &[&address]);
     let id = uuid::Uuid::new_v4().to_string();
-    let connection = Connection { key: id.clone(), label: label.clone(), params: Arc::new(params) };
+    // Items from the last start may have been waiting for this password.
+    engine.transfers.unlock(&params);
+    let connection =
+        Connection { key: id.clone(), label: label.clone(), params: Arc::new(params), site_id };
     engine.sessions.add(connection, client);
     Ok(SessionInfo { id, label, home })
 }
@@ -344,6 +347,42 @@ pub fn transfer_pause(engine: State<'_, Engine>, ids: Vec<u64>) {
 #[tauri::command]
 pub fn transfer_resume(engine: State<'_, Engine>, ids: Vec<u64>) {
     engine.transfers.resume(&ids);
+}
+
+/// Connections whose password is missing since the last start of the program.
+#[tauri::command]
+pub fn transfer_locked(engine: State<'_, Engine>, ids: Vec<u64>) -> Vec<LockedConnection> {
+    engine.transfers.locked(&ids)
+}
+
+/// Makes queued items of a former connection usable again.
+///
+/// Without a `password` the credential store is asked. Returns `false` if the
+/// user has to enter the password. It is tested before it is accepted.
+#[tauri::command]
+pub async fn transfer_unlock(
+    engine: State<'_, Engine>,
+    key: String,
+    password: Option<String>,
+) -> Result<bool> {
+    let Some(connection) = engine.transfers.locked_connection(&key) else { return Ok(true) };
+    let password = match (password, &connection.site_id) {
+        (Some(password), _) => Some(password),
+        // The user can still enter the password if the store does not work.
+        (None, Some(site_id)) => secrets::load(site_id).await.unwrap_or_else(|error| {
+            log::info!("no stored password: {error}");
+            None
+        }),
+        (None, None) => None,
+    };
+    let Some(password) = password else { return Ok(false) };
+    let mut params = ConnectParams::clone(&connection.params);
+    params.password = password;
+    let timeout = engine.settings.get().timeout();
+    let client = RemoteClient::connect(&params, &engine.trust, timeout).await?;
+    client.disconnect().await;
+    engine.transfers.unlock(&params);
+    Ok(true)
 }
 
 #[tauri::command]

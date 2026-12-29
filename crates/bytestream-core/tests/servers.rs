@@ -180,10 +180,20 @@ async fn transfer_queue() {
     for params in servers() {
         let mut client = connect(&params, &trust).await;
         let remote = test_folder(&mut client, "queue").await;
-        let connection =
-            Connection { key: "test".into(), label: "test".into(), params: Arc::new(params) };
+        let connection = Connection {
+            key: "test".into(),
+            label: "test".into(),
+            params: Arc::new(params),
+            site_id: None,
+        };
         let settings = Arc::new(SharedSettings::new(Settings::default()));
-        let manager = TransferManager::new(settings.clone(), trust.clone(), EventSink::null());
+        let state = tempfile::tempdir().unwrap();
+        let manager = TransferManager::new(
+            state.path().join("queue.json"),
+            settings.clone(),
+            trust.clone(),
+            EventSink::null(),
+        );
 
         // Upload a folder tree with a large, an empty and several small files.
         let local = tempfile::tempdir().unwrap();
@@ -232,8 +242,25 @@ async fn transfer_queue() {
         let partial = std::fs::metadata(&paused.local_path).unwrap().len();
         assert!(partial > 0 && partial < big.len() as u64, "{partial}");
         settings.set(Settings::default());
+
+        // Restart the program: everything is still there except the password.
+        manager.save();
+        drop(manager);
+        let queue_file = state.path().join("queue.json");
+        let saved = std::fs::read_to_string(&queue_file).unwrap();
+        assert!(!saved.contains("bytestream-test"), "the password must not be saved");
+        let manager = TransferManager::new(queue_file, settings, trust.clone(), EventSink::null());
+        assert_eq!(manager.locked(&ids).len(), 1);
         manager.resume(&ids);
-        wait(&manager, 12).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(manager.list().iter().all(|i| i.state != TransferState::Running));
+        manager.unlock(&connection.params);
+        assert!(manager.locked(&ids).is_empty());
+        manager.resume(&ids);
+        // Items completed before the restart are not kept.
+        let count = manager.list().len();
+        assert!((1..=12).contains(&count), "{count}");
+        wait(&manager, count).await;
         assert!(manager.list().iter().all(|i| i.state == TransferState::Completed));
         assert_eq!(std::fs::read(target.join("tree/big.bin")).unwrap(), big);
         assert_eq!(std::fs::read_to_string(target.join("tree/sub/7.txt")).unwrap(), "file 7");

@@ -27,9 +27,10 @@ use url::Url;
 
 use super::{
     MirrorProgress, MirrorProject, MirrorState,
-    content::{process_css, process_html},
+    content::{process_css, process_html, route_fragment, strip_section, visible_text},
     parse_start_urls,
     paths::{PathRegistry, relative_link, short_hash},
+    render::{PageContent, PageRenderer, RenderMode},
     scope::{LinkKind, Rules},
 };
 use crate::{
@@ -92,6 +93,12 @@ struct FileRecord {
     charset: Option<String>,
     etag: Option<String>,
     last_modified: Option<String>,
+    /// The file contains the result of the scripts of the page.
+    #[serde(default)]
+    rendered: bool,
+    /// The page contains no scripts, so its content only depends on this file.
+    #[serde(default)]
+    is_static: bool,
 }
 
 /// Memory of a project, saved in the cache folder.
@@ -145,6 +152,13 @@ struct Context {
     robots: std::sync::Mutex<HashMap<String, RobotRules>>,
     respect_robots: bool,
     max_file_bytes: u64,
+    /// Browser engine; `None` if scripts must not be executed.
+    renderer: Option<Arc<dyn PageRenderer>>,
+    render_mode: RenderMode,
+    render_user_agent: String,
+    events: EventSink,
+    /// Name of the project for the message log.
+    name: String,
     /// Bytes received in this run.
     received: AtomicU64,
     /// Numbers the temporary files.
@@ -156,6 +170,7 @@ pub async fn run(
     project: &MirrorProject,
     settings: &Arc<SharedSettings>,
     events: &EventSink,
+    renderer: Option<Arc<dyn PageRenderer>>,
     cancel: CancellationToken,
 ) -> Result<MirrorProgress> {
     let cache = project.folder.join(CACHE_FOLDER);
@@ -192,6 +207,11 @@ pub async fn run(
         robots: Default::default(),
         respect_robots: project.respect_robots,
         max_file_bytes: project.max_file_mib.map_or(u64::MAX, |mib| mib.saturating_mul(1 << 20)),
+        renderer: renderer.filter(|_| project.render != RenderMode::Off),
+        render_mode: project.render,
+        render_user_agent: project.user_agent.trim().to_owned(),
+        events: events.clone(),
+        name: project.name.clone(),
         received: AtomicU64::new(0),
         next_file: AtomicU64::new(0),
     });
@@ -247,7 +267,7 @@ struct Crawler<'a> {
 impl Crawler<'_> {
     /// Adds an address unless it is known already.
     fn enqueue(&mut self, mut task: Task) {
-        task.url.set_fragment(None);
+        strip_section(&mut task.url);
         if self.seen.insert(task.url.as_str().to_owned()) {
             self.queue.push_back(task);
         }
@@ -484,6 +504,14 @@ impl Context {
             }
         };
 
+        let fetched = match fetched {
+            Fetched::New { file, media_type, record } => {
+                let record = self.execute_scripts(&task.url, &file, &media_type, record).await?;
+                Fetched::New { file, media_type, record }
+            }
+            other => other,
+        };
+
         let links = match &fetched {
             Fetched::Unchanged => match known {
                 Some(file) => {
@@ -497,6 +525,55 @@ impl Context {
         Ok((fetched, links))
     }
 
+    /// Replaces a page by the result of its scripts if this is configured and
+    /// worthwhile. Returns the updated record.
+    async fn execute_scripts(
+        &self,
+        url: &Url,
+        file: &Path,
+        media_type: &str,
+        mut record: FileRecord,
+    ) -> Result<FileRecord> {
+        // Browser engines always output HTML, never XHTML.
+        let Some(renderer) = self.renderer.as_ref().filter(|_| media_type == "text/html") else {
+            return Ok(record);
+        };
+        let original = fs::read(file).await?;
+        if !contains_script(&original) {
+            record.is_static = true;
+            return Ok(record);
+        }
+        // The content depends on data these values know nothing about.
+        record.etag = None;
+        record.last_modified = None;
+
+        let page = match renderer.render(url, &self.render_user_agent).await {
+            Ok(page) => page,
+            Err(error) => {
+                // The original is better than nothing.
+                let args = [url.as_str(), error.detail.as_str()];
+                self.events.log(LogLevel::Error, &self.name, "mirrorRenderFailed", &args);
+                return Ok(record);
+            }
+        };
+        // The script has forwarded to a page that may be excluded.
+        if page.url.origin() != url.origin() || page.html.len() as u64 > MAX_TEXT_BYTES {
+            return Ok(record);
+        }
+        let mut rendered = record.clone();
+        rendered.charset = Some("utf-8".to_owned());
+        rendered.rendered = true;
+        let is_better = self.render_mode == RenderMode::Always || {
+            let before = page_content(&original, url, &record)?;
+            page_content(page.html.as_bytes(), url, &rendered)?.adds_to(&before, url)
+        };
+        if !is_better {
+            return Ok(record);
+        }
+        fs::write(file, page.html).await?;
+        Ok(rendered)
+    }
+
     /// Sends one request and saves the answer to a temporary file.
     async fn request(&self, task: &Task, known: Option<&FileRecord>) -> Result<Fetched> {
         let timeout = self.settings.get().timeout();
@@ -506,8 +583,14 @@ impl Context {
         if let Some(referer) = &task.referer
             && !(referer.scheme() == "https" && task.url.scheme() == "http")
         {
+            let mut referer = referer.clone();
+            referer.set_fragment(None);
             request = request.header(REFERER, referer.as_str());
         }
+        // An unchanged page can still show new data if scripts load it.
+        let known = known.filter(|known| {
+            self.renderer.is_none() || known.format != Format::Html || known.is_static
+        });
         if let Some(known) = known {
             if let Some(etag) = &known.etag {
                 request = request.header(IF_NONE_MATCH, etag);
@@ -551,6 +634,8 @@ impl Context {
             charset,
             etag: text(ETAG),
             last_modified: text(LAST_MODIFIED),
+            rendered: false,
+            is_static: false,
         };
         let limit = match format {
             Format::Other => self.max_file_bytes,
@@ -591,7 +676,12 @@ impl Context {
         let bytes = fs::read(file).await?;
         let mut links = Links::new();
         transform(&bytes, url, record, &mut |kind, target| {
-            links.push((kind, target.clone()));
+            let mut target = target.clone();
+            // Without its scripts a page cannot show different routes.
+            if !record.rendered {
+                target.set_fragment(None);
+            }
+            links.push((kind, target));
             None
         })?;
         Ok(links)
@@ -632,6 +722,21 @@ impl Context {
         });
         rules.await.as_ref().is_none_or(|robot| robot.allowed(url.as_str()))
     }
+}
+
+/// Whether a page contains or loads scripts.
+fn contains_script(html: &[u8]) -> bool {
+    html.windows(7).any(|part| part.eq_ignore_ascii_case(b"<script"))
+}
+
+/// Measures the content of a page.
+fn page_content(html: &[u8], url: &Url, record: &FileRecord) -> Result<PageContent> {
+    let mut links = HashSet::new();
+    transform(html, url, record, &mut |_, target| {
+        links.insert(target.clone());
+        None
+    })?;
+    Ok(PageContent { text: visible_text(html)?, links })
 }
 
 /// Joins a manifest path to the project folder.
@@ -703,10 +808,18 @@ fn rewrite_all(folder: &Path, context: &Context, manifest: &Manifest) -> Result<
         // The cache may have been cleaned up by the user.
         let Ok(bytes) = std::fs::read(context.raw_path(address)) else { continue };
         let output = transform(&bytes, &url, file, &mut |_, target| {
-            Some(match lookup(manifest, target) {
-                Some(path) => relative_link(&file.path, path),
-                None => target.to_string(),
-            })
+            if let Some(path) = lookup(manifest, target) {
+                return Some(relative_link(&file.path, path));
+            }
+            // The route may not have been copied, but the page around it.
+            if let Some(route) = route_fragment(target) {
+                let mut page = target.clone();
+                page.set_fragment(None);
+                if let Some(path) = lookup(manifest, &page) {
+                    return Some(format!("{}#{route}", relative_link(&file.path, path)));
+                }
+            }
+            Some(target.to_string())
         })?;
         let destination = local_path(folder, &file.path);
         if let Some(parent) = destination.parent() {

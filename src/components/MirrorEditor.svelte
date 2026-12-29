@@ -38,6 +38,7 @@
       connections: 4,
       delayMs: 100,
       respectRobots: true,
+      render: 'auto',
       userAgent: '',
       lastRun: null,
     },
@@ -65,6 +66,12 @@
     ['host', 'mirror.scopeHost'],
     ['domain', 'mirror.scopeDomain'],
     ['everywhere', 'mirror.scopeEverywhere'],
+  ];
+
+  const renderModes: [MirrorProject['render'], TranslationKey][] = [
+    ['auto', 'mirror.renderAuto'],
+    ['always', 'mirror.renderAlways'],
+    ['off', 'mirror.renderOff'],
   ];
 
   async function browse() {
@@ -137,6 +144,13 @@
   </div>
   <label class="check">
     <input type="checkbox" bind:checked={project.externalAssets} />{t('mirror.externalAssets')}
+  </label>
+  <label class="field">
+    <span>{t('mirror.render')}</span>
+    <select bind:value={project.render}>
+      {#each renderModes as [value, key] (value)}<option {value}>{t(key)}</option>{/each}
+    </select>
+    <span class="hint">{t('mirror.renderHint')}</span>
   </label>
   <label class="field">
     <span>{t('mirror.filters')}</span>

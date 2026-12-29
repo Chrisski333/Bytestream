@@ -11,12 +11,12 @@
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Result, store};
 
 /// Which kind of identity a prompt is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrustKind {
     Certificate,
@@ -24,7 +24,7 @@ pub enum TrustKind {
 }
 
 /// Information the user needs to decide whether to trust a server.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustPrompt {
     pub kind: TrustKind,

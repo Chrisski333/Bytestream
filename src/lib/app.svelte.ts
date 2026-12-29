@@ -12,6 +12,7 @@ import type {
   DownloadItem,
   FileEntry,
   LocalListing,
+  LockedConnection,
   LogEntry,
   MirrorProgress,
   MirrorProject,
@@ -303,6 +304,40 @@ class AppState {
     const policy = conflicts > 0 ? await ui.conflict(conflicts) : 'rename';
     if (!policy) return;
     await ui.attempt(() => api.transferEnqueue(session.id, direction, sources, target, policy));
+  }
+
+  /**
+   * Continues transfers. After a restart of the program, passwords that are not
+   * in the credential store have to be entered once more.
+   */
+  async resumeTransfers(ids: number[]): Promise<void> {
+    await ui.attempt(async () => {
+      for (const connection of await api.transferLocked(ids)) await this.unlock(connection);
+      // Ignores the items of connections that are still locked.
+      await api.transferResume(ids);
+    });
+  }
+
+  private async unlock({ key, label, host, username }: LockedConnection): Promise<void> {
+    let password: string | null = null;
+    for (;;) {
+      try {
+        if (await api.transferUnlock(key, password)) return;
+      } catch (error) {
+        const { code, trust } = toCoreError(error);
+        if (trust) {
+          if (!(await ui.trust(trust))) return;
+          await api.trustIdentity(trust.endpoint, trust.fingerprint);
+          continue;
+        }
+        ui.showError(error);
+        // Only a wrong password can be corrected here.
+        if (code !== 'auth') return;
+      }
+      const account = `${username}@${host}`;
+      password = await ui.password(label === host ? account : `${label}: ${account}`);
+      if (password === null) return;
+    }
   }
 
   /** Whether quitting now would interrupt something. */

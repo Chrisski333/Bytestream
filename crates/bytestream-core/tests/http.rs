@@ -22,7 +22,9 @@ use bytestream_core::{
     ErrorCode,
     download::{DownloadItem, DownloadManager, DownloadState, NewDownload},
     events::{CoreEvent, EventSink},
-    mirror::{MirrorManager, MirrorProject, MirrorState, Scope},
+    mirror::{
+        MirrorManager, MirrorProject, MirrorState, PageRenderer, RenderMode, RenderedPage, Scope,
+    },
     settings::{Settings, SharedSettings},
 };
 use sha2::{Digest, Sha256};
@@ -335,7 +337,7 @@ fn mirror_manager(folder: &Path) -> (MirrorManager, Events) {
             sender.lock().unwrap().push(progress.state);
         }
     });
-    (MirrorManager::new(folder.join("mirrors.json"), settings(), sink), events)
+    (MirrorManager::new(folder.join("mirrors.json"), settings(), sink, None), events)
 }
 
 fn project(address: &str, folder: PathBuf) -> MirrorProject {
@@ -473,4 +475,91 @@ async fn depth_and_file_limits() {
     // Two projects must not share a folder.
     let duplicate = project(&address, folder.path().join("count"));
     assert_eq!(manager.save(duplicate).unwrap_err().code, ErrorCode::AlreadyExists);
+}
+
+/// Stands in for a browser engine. Knows the results of the scripts in advance.
+struct FakeBrowser {
+    pages: Vec<(&'static str, &'static str)>,
+    opened: Mutex<Vec<String>>,
+}
+
+impl PageRenderer for FakeBrowser {
+    fn render<'a>(
+        &'a self,
+        url: &'a url::Url,
+        _user_agent: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, bytestream_core::Result<RenderedPage>> {
+        let route = url.fragment().map(|f| format!("#{f}")).unwrap_or_default();
+        let address = format!("{}{route}", url.path());
+        self.opened.lock().unwrap().push(address.clone());
+        let page = self.pages.iter().find(|(known, _)| *known == address);
+        let result = match page {
+            Some((_, html)) => Ok(RenderedPage { url: url.clone(), html: (*html).to_owned() }),
+            None => Err(bytestream_core::Error::new(ErrorCode::Internal, "crashed")),
+        };
+        Box::pin(async { result })
+    }
+}
+
+#[tokio::test]
+async fn pages_created_by_scripts() {
+    let site = Site::default();
+    site.add("/", "text/html", "<div id=app></div><script src=/app.js></script>");
+    site.add("/app.js", "text/javascript", "");
+    // Shows the same with and without scripts and must stay untouched.
+    site.add("/classic", "text/html", "<p>Text</p><script>menu()</script>");
+    site.add("/static", "text/html", "<p>No code at all</p>");
+    // Cannot be opened by the browser; the original is stored.
+    site.add("/broken", "text/html", "<p>Fallback</p><script>x</script>");
+    let (site, address) = start(site).await;
+    let browser = Arc::new(FakeBrowser {
+        pages: vec![
+            (
+                "/",
+                "<a href=/classic>c</a><a href=/static>s</a><a href='/broken'>b</a>\
+                 <a href='#/shop'>shop</a><a href='#top'>top</a>",
+            ),
+            ("/#/shop", "<h1>All products of the shop</h1><a href='#/'>home</a>"),
+            ("/#/", "<h1>Welcome</h1><a href='#/shop'>shop</a>"),
+            ("/classic", "<p>Text</p>"),
+        ],
+        opened: Mutex::default(),
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let events = Events::default();
+    let sender = events.clone();
+    let sink = EventSink::new(move |event| {
+        if let CoreEvent::Mirror(progress) = event {
+            sender.lock().unwrap().push(progress.state);
+        }
+    });
+    let path = folder.path().join("mirrors.json");
+    let manager = MirrorManager::new(path, settings(), sink, Some(browser.clone()));
+    let target = folder.path().join("copy");
+    let project = manager.save(project(&address, target.clone())).unwrap();
+    assert_eq!(project.render, RenderMode::Auto);
+    assert_eq!(mirror(&manager, &events, &project.id).await, MirrorState::Completed);
+
+    let host = target.join(address.trim_start_matches("http://").replace(':', "_"));
+    let read = |name: &str| std::fs::read_to_string(host.join(name)).unwrap();
+    let index = read("index.html");
+    assert!(index.contains("href=\"classic.html\"") && index.contains("'#top'"), "{index}");
+    assert!(read("classic.html").contains("menu()"));
+    assert!(read("static.html").contains("No code"));
+    assert!(read("broken.html").contains("Fallback"));
+    // Every route has become a file of its own, and they link to each other.
+    let (_, shop) = index.split_once("<a href=\"index_").unwrap();
+    let shop = read(&format!("index_{}", shop.split_once('"').unwrap().0));
+    assert!(shop.contains("All products"), "{shop}");
+    let (_, home) = shop.split_once("<a href=\"").unwrap();
+    assert!(read(home.split_once('"').unwrap().0).contains("Welcome"), "{shop}");
+    let opened = browser.opened.lock().unwrap().clone();
+    assert!(!opened.contains(&"/static".to_owned()), "{opened:?}");
+
+    // Pages with scripts are opened again by an update, static ones are not
+    // even transferred.
+    site.requests.lock().unwrap().clear();
+    assert_eq!(mirror(&manager, &events, &project.id).await, MirrorState::Completed);
+    assert_eq!(browser.opened.lock().unwrap().len(), 2 * opened.len());
+    assert_eq!(site.count("[304]"), 1);
 }

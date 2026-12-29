@@ -126,6 +126,14 @@ export interface TransferItem {
   error: CoreError | null;
 }
 
+/** Server of queued transfers whose password is unknown after a restart. */
+export interface LockedConnection {
+  key: string;
+  label: string;
+  host: string;
+  username: string;
+}
+
 export type DownloadState = 'pending' | 'running' | 'paused' | 'completed' | 'failed';
 
 export interface DownloadItem {
@@ -166,6 +174,8 @@ export interface MirrorProject {
   connections: number;
   delayMs: number;
   respectRobots: boolean;
+  /** Whether scripts are executed before a page is copied. */
+  render: 'off' | 'auto' | 'always';
   userAgent: string;
   lastRun: {
     finishedAt: number;

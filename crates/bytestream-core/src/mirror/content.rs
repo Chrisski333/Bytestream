@@ -12,7 +12,7 @@ use std::{
 
 use encoding_rs::{Encoding, UTF_8};
 use lol_html::{
-    AsciiCompatibleEncoding, HtmlRewriter, Settings, element,
+    AsciiCompatibleEncoding, HtmlRewriter, Settings, doc_text, element,
     html_content::{ContentType, Element},
     text,
 };
@@ -66,13 +66,33 @@ static CSS_LINK: LazyLock<Regex> = LazyLock::new(|| {
     .expect("the pattern is valid")
 });
 
+/// Returns the fragment if it selects a page rather than a section.
+///
+/// Some applications running in the browser put the name of the current page
+/// behind the `#`, as in `/#/products` or `/#!/products`. Such a fragment is part
+/// of the address, although it is never sent to the server.
+pub fn route_fragment(url: &Url) -> Option<&str> {
+    url.fragment().filter(|fragment| is_route(fragment))
+}
+
+fn is_route(fragment: &str) -> bool {
+    fragment.starts_with('/') || fragment.starts_with("!/")
+}
+
+/// Removes the fragment unless it selects a page, see [`route_fragment`].
+pub fn strip_section(url: &mut Url) {
+    if route_fragment(url).is_none() {
+        url.set_fragment(None);
+    }
+}
+
 /// Resolves a link and keeps its fragment (`#section`).
 ///
 /// Returns `None` if the link should stay as it is.
 fn resolve(link: &str, kind: LinkKind, base: &Url, resolver: &mut Resolver) -> Option<String> {
     let link = link.trim();
     // Links within the same page work without changes.
-    if link.is_empty() || link.starts_with('#') {
+    if link.is_empty() || link.strip_prefix('#').is_some_and(|fragment| !is_route(fragment)) {
         return None;
     }
     let mut url = base.join(link).ok()?;
@@ -80,8 +100,12 @@ fn resolve(link: &str, kind: LinkKind, base: &Url, resolver: &mut Resolver) -> O
         // mailto:, javascript:, data: …
         return None;
     }
-    let fragment = url.fragment().map(str::to_owned);
-    url.set_fragment(None);
+    // A route stays in the address, the resolver has to deal with it.
+    let fragment = match route_fragment(&url) {
+        Some(_) => None,
+        None => url.fragment().map(str::to_owned),
+    };
+    strip_section(&mut url);
     let mut replacement = resolver(kind, &url)?;
     if let Some(fragment) = fragment {
         replacement = format!("{replacement}#{fragment}");
@@ -307,6 +331,27 @@ pub fn process_html(
     Ok(output)
 }
 
+/// Counts the visible characters of a page, not including white space.
+pub fn visible_text(html: &[u8]) -> Result<usize> {
+    let (all, hidden) = (Cell::new(0), Cell::new(0));
+    let count = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    let settings = Settings::new()
+        .with_strict(false)
+        .append_document_content_handler(doc_text!(|chunk| {
+            all.set(all.get() + count(chunk.as_str()));
+            Ok(())
+        }))
+        .append_element_content_handler(text!("script, style, noscript, title", |chunk| {
+            hidden.set(hidden.get() + count(chunk.as_str()));
+            Ok(())
+        }));
+    let failed = |error| Error::new(ErrorCode::Protocol, format!("HTML: {error}"));
+    let mut rewriter = HtmlRewriter::new(settings, |_: &[u8]| {});
+    rewriter.write(html).map_err(failed)?;
+    rewriter.end().map_err(failed)?;
+    Ok(all.get() - hidden.get())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +375,21 @@ mod tests {
         assert_eq!(rewrite("<img src=/i.png>"), r#"<img src="A:https://a.org/i.png">"#);
         let unchanged = r##"<a href="#top"></a><a href="mailto:x@y"></a><img src="data:,x">"##;
         assert_eq!(rewrite(unchanged), unchanged);
+    }
+
+    #[test]
+    fn routes_are_part_of_the_address() {
+        assert_eq!(
+            rewrite(r##"<a href="#/x">"##),
+            r#"<a href="P:https://a.org/dir/page.html#/x">"#
+        );
+        assert_eq!(rewrite(r#"<a href="/b#!/y">"#), r#"<a href="P:https://a.org/b#!/y">"#);
+    }
+
+    #[test]
+    fn invisible_text_is_not_counted() {
+        let html = "<title>t</title><style>a{}</style><p>a b<script>x()</script></p>\u{e4}";
+        assert_eq!(visible_text(html.as_bytes()).unwrap(), 3);
     }
 
     #[test]

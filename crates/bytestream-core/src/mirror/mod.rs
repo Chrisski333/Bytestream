@@ -15,6 +15,7 @@
 mod content;
 mod crawler;
 mod paths;
+mod render;
 mod scope;
 
 use std::{
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+pub use render::{PageRenderer, RenderMode, RenderedPage};
 pub use scope::Scope;
 
 use crate::{
@@ -63,6 +65,8 @@ pub struct MirrorProject {
     pub delay_ms: u64,
     /// Follow the rules in `robots.txt`.
     pub respect_robots: bool,
+    /// Whether the scripts of pages are executed before copying them.
+    pub render: RenderMode,
     /// Empty = [`crate::USER_AGENT`].
     pub user_agent: String,
     /// Result of the last run.
@@ -86,6 +90,7 @@ impl Default for MirrorProject {
             connections: 4,
             delay_ms: 100,
             respect_robots: true,
+            render: RenderMode::default(),
             user_agent: String::new(),
             last_run: None,
         }
@@ -159,6 +164,7 @@ struct Inner {
     running: Mutex<HashMap<String, CancellationToken>>,
     settings: Arc<SharedSettings>,
     events: EventSink,
+    renderer: Option<Arc<dyn PageRenderer>>,
 }
 
 /// Manages all website copies; clones refer to the same instance.
@@ -166,14 +172,21 @@ struct Inner {
 pub struct MirrorManager(Arc<Inner>);
 
 impl MirrorManager {
-    /// Loads the projects from `path`.
-    pub fn new(path: PathBuf, settings: Arc<SharedSettings>, events: EventSink) -> Self {
+    /// Loads the projects from `path`. Without a `renderer` scripts are never
+    /// executed, whatever the projects say.
+    pub fn new(
+        path: PathBuf,
+        settings: Arc<SharedSettings>,
+        events: EventSink,
+        renderer: Option<Arc<dyn PageRenderer>>,
+    ) -> Self {
         Self(Arc::new(Inner {
             projects: Mutex::new(store::load_json(&path)),
             running: Mutex::default(),
             path,
             settings,
             events,
+            renderer,
         }))
     }
 
@@ -261,7 +274,9 @@ impl Inner {
     async fn run(&self, project: MirrorProject, cancel: CancellationToken) {
         let (id, name) = (project.id.clone(), project.name.clone());
         self.events.log(LogLevel::Info, &name, "mirrorStarted", &[]);
-        let result = crawler::run(&project, &self.settings, &self.events, cancel).await;
+        let result =
+            crawler::run(&project, &self.settings, &self.events, self.renderer.clone(), cancel)
+                .await;
         let progress = result.unwrap_or_else(|error| {
             let mut progress = MirrorProgress::new(&id);
             progress.state = MirrorState::Failed;

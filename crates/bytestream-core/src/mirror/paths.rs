@@ -6,6 +6,7 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_enco
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use super::content::route_fragment;
 use crate::names::sanitize_component;
 
 /// Longest directory or file name. Kept short because Windows limits complete
@@ -111,9 +112,14 @@ fn preferred_path(url: &Url, media_type: &str) -> String {
     );
 
     let mut name = if name.is_empty() { "index.html".to_owned() } else { local_name(name) };
-    // Different parameters mean different content.
-    if let Some(query) = url.query().filter(|query| !query.is_empty()) {
-        let hash = short_hash(query, 8);
+    // Different parameters mean different content, and so do different routes.
+    let query = url.query().unwrap_or_default();
+    let variant = match route_fragment(url) {
+        Some(route) => format!("{query}#{route}"),
+        None => query.to_owned(),
+    };
+    if !variant.is_empty() {
+        let hash = short_hash(&variant, 8);
         name = match name.rsplit_once('.') {
             Some((stem, extension)) => format!("{stem}_{hash}.{extension}"),
             None => format!("{name}_{hash}"),

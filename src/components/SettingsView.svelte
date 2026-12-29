@@ -111,6 +111,7 @@
       </section>
     </div>
     <p class="hint selectable">AUTEVICO Bytestream · {t('settings.version', app.version)}</p>
+    <p class="hint selectable">{t('settings.license')}<br />{t('settings.warranty')}</p>
   </div>
 {/if}
 

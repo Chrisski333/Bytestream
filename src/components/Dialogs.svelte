@@ -62,7 +62,8 @@
     </Modal>
   {:else if request?.type === 'prompt'}
     {const submit = $derived(() => {
-      const value = text.trim();
+      // Spaces can be part of a password.
+      const value = request.secret ? text : text.trim();
       if (value) finish(() => request.resolve(value));
     })}
     <Modal
@@ -73,14 +74,21 @@
     >
       <label class="field">
         <span>{request.label}</span>
-        <input bind:value={text} autocomplete="off" spellcheck="false" />
+        <input
+          type={request.secret ? 'password' : 'text'}
+          bind:value={text}
+          autocomplete="off"
+          spellcheck="false"
+        />
       </label>
       {#if request.hint}<p class="hint">{request.hint}</p>{/if}
       {#snippet footer()}
         <button type="button" onclick={() => finish(() => request.resolve(null))}>
           {t('common.cancel')}
         </button>
-        <button class="primary" disabled={!text.trim()}>{t('common.ok')}</button>
+        <button class="primary" disabled={!(request.secret ? text : text.trim())}>
+          {t('common.ok')}
+        </button>
       {/snippet}
     </Modal>
   {:else if request?.type === 'conflict'}

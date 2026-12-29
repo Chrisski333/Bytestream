@@ -95,7 +95,7 @@
                 class="icon"
                 title={label}
                 aria-label={label}
-                onclick={() => api.transferResume([item.id])}
+                onclick={() => app.resumeTransfers([item.id])}
               >
                 <Icon name={item.state === 'failed' ? 'retry' : 'play'} />
               </button>

@@ -36,6 +36,8 @@
     "active": true,
     "targets": ["nsis", "app", "dmg", "deb", "rpm", "appimage"],
     "publisher": "AUTEVICO",
+    "license": "GPL-3.0-only",
+    "licenseFile": "../LICENSE",
     "category": "Utility",
     "shortDescription": "FTP client and download manager",
     "longDescription": "AUTEVICO Bytestream transfers files via FTP, FTPS and SFTP, manages HTTP downloads and copies websites for offline use.",

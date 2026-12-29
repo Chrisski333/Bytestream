@@ -73,7 +73,7 @@
       <button disabled={active.length === 0} onclick={() => api.transferPause(active)}>
         {t('queue.pauseAll')}
       </button>
-      <button disabled={stopped.length === 0} onclick={() => api.transferResume(stopped)}>
+      <button disabled={stopped.length === 0} onclick={() => app.resumeTransfers(stopped)}>
         {t('queue.resumeAll')}
       </button>
       <button disabled={finished.length === 0} onclick={() => api.transferRemove(finished)}>

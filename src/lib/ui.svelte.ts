@@ -11,6 +11,8 @@ export type DialogRequest =
       label: string;
       hint: string;
       value: string;
+      /** Hides the input, for passwords. */
+      secret: boolean;
       resolve: (value: string | null) => void;
     }
   | { type: 'trust'; prompt: TrustPrompt; resolve: (value: boolean) => void }
@@ -52,7 +54,14 @@ class UiState {
 
   prompt(title: string, label: string, value = '', hint = ''): Promise<string | null> {
     return new Promise((resolve) =>
-      this.dialogs.push({ type: 'prompt', title, label, hint, value, resolve }),
+      this.dialogs.push({ type: 'prompt', title, label, hint, value, secret: false, resolve }),
+    );
+  }
+
+  password(hint: string): Promise<string | null> {
+    const [title, label] = [t('queue.passwordTitle'), t('connect.password')];
+    return new Promise((resolve) =>
+      this.dialogs.push({ type: 'prompt', title, label, hint, value: '', secret: true, resolve }),
     );
   }
 

@@ -61,7 +61,7 @@ pub enum ErrorCode {
 }
 
 /// An error consisting of a translatable code and a technical detail.
-#[derive(Debug, Clone, Serialize, thiserror::Error)]
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
 #[error("{code:?}: {detail}")]
 #[serde(rename_all = "camelCase")]
 pub struct Error {

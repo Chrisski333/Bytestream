@@ -5,9 +5,13 @@
 //! independent of the one used for browsing, so the file lists stay responsive
 //! during large transfers. Connections are kept in a small pool because logging
 //! in again for each of many small files would be slow.
+//!
+//! The queue survives a restart of the program. It is saved to a file without
+//! passwords; connections that need one are "locked" after a restart until the
+//! password is supplied again, see [`TransferManager::unlock`].
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::SeekFrom,
     path::{Path, PathBuf},
     sync::{
@@ -36,6 +40,7 @@ use crate::{
     rate::SpeedMeter,
     remote::{ConnectParams, EntryKind, RemoteClient, TransferControl},
     settings::SharedSettings,
+    store,
     trust::TrustStore,
 };
 
@@ -47,6 +52,11 @@ const POOL_IDLE: Duration = Duration::from_secs(30);
 const POOL_TEST_AFTER: Duration = Duration::from_secs(5);
 /// Number of files announced at once while folders are being scanned.
 const SCAN_BATCH: usize = 200;
+/// Shortest interval between two saves of a changed queue.
+const SAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// Password sent by [`ConnectParams::normalized`] for anonymous logins. It is no
+/// secret, therefore such connections are never locked.
+const ANONYMOUS_PASSWORD: &str = "anonymous@";
 
 /// Direction of a transfer as seen from the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +67,7 @@ pub enum Direction {
 }
 
 /// Life cycle of a queued file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TransferState {
     Pending,
@@ -70,7 +80,10 @@ pub enum TransferState {
 }
 
 /// One file in the queue, in the form shown to the user.
-#[derive(Debug, Clone, Serialize)]
+///
+/// A folder that has not been read completely is represented by an item, too.
+/// Resuming it reads the folder and adds the missing files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferItem {
     pub id: u64,
@@ -95,10 +108,22 @@ pub struct Connection {
     /// Name shown to the user.
     pub label: String,
     pub params: Arc<ConnectParams>,
+    /// Saved site whose password is in the credential store, if any.
+    pub site_id: Option<String>,
+}
+
+/// A connection whose password is unknown since the program was restarted.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedConnection {
+    pub key: String,
+    pub label: String,
+    pub host: String,
+    pub username: String,
 }
 
 /// A file or folder to be transferred.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Source {
     /// Complete path on the source side.
@@ -107,6 +132,19 @@ pub struct Source {
     pub kind: EntryKind,
     pub size: Option<u64>,
     pub modified: Option<i64>,
+}
+
+/// The task of turning files and folders into queue items.
+#[derive(Clone)]
+struct Scan {
+    /// Items remember which scan has created them. A repeated scan can thereby
+    /// tell which files are in the queue already.
+    id: u64,
+    connection: Connection,
+    direction: Direction,
+    sources: Vec<Source>,
+    target: String,
+    policy: ConflictPolicy,
 }
 
 /// Internal bookkeeping for one queued file.
@@ -126,6 +164,12 @@ struct Entry {
     /// is our own and may be continued regardless of the conflict policy.
     started: bool,
     attempts: u32,
+    /// The scan that has created the item.
+    scan_id: u64,
+    /// The path on the source side, which never changes.
+    source_path: String,
+    /// Only for items that represent an unfinished scan.
+    scan: Option<Scan>,
 }
 
 #[derive(Default)]
@@ -140,6 +184,50 @@ struct Queue {
     busy: usize,
     /// Items changed since the last report.
     changed: HashSet<u64>,
+    /// Scans in progress. They are saved, so that folders are read completely
+    /// even if the program ends in the meantime.
+    scans: HashMap<u64, Scan>,
+    next_scan: u64,
+    /// Keys of connections without their password.
+    locked: HashSet<String>,
+    /// Something worth saving has changed.
+    dirty: bool,
+}
+
+/// A connection as written to the disk. [`ConnectParams`] never serialises the
+/// password; only the fact that there is one is recorded.
+#[derive(Serialize, Deserialize)]
+struct SavedConnection {
+    key: String,
+    label: String,
+    params: ConnectParams,
+    site_id: Option<String>,
+    needs_password: bool,
+}
+
+/// An [`Entry`] as written to the disk. Connections are stored separately,
+/// because thousands of items commonly share the same one.
+#[derive(Serialize, Deserialize)]
+struct SavedEntry {
+    item: TransferItem,
+    /// Index in [`SavedQueue::connections`].
+    connection: usize,
+    policy: ConflictPolicy,
+    source_modified: Option<i64>,
+    started: bool,
+    scan_id: u64,
+    source_path: String,
+    /// Sources and target folder of an unfinished scan.
+    scan: Option<(Vec<Source>, String)>,
+}
+
+/// Content of the queue file.
+#[derive(Default, Serialize, Deserialize)]
+struct SavedQueue {
+    next_id: u64,
+    next_scan: u64,
+    connections: Vec<SavedConnection>,
+    entries: Vec<SavedEntry>,
 }
 
 /// An idle connection waiting for its next use.
@@ -150,6 +238,9 @@ struct Pooled {
 }
 
 struct Inner {
+    path: PathBuf,
+    /// Held while saving, so that an older state never replaces a newer one.
+    saving: Mutex<()>,
     queue: Mutex<Queue>,
     pool: Mutex<Vec<Pooled>>,
     wake: Notify,
@@ -169,10 +260,19 @@ enum Outcome {
 }
 
 impl TransferManager {
-    /// Creates the queue and starts its scheduler. Requires a Tokio runtime.
-    pub fn new(settings: Arc<SharedSettings>, trust: Arc<TrustStore>, events: EventSink) -> Self {
+    /// Loads the queue from `path` and starts its scheduler. Requires a Tokio
+    /// runtime.
+    pub fn new(
+        path: PathBuf,
+        settings: Arc<SharedSettings>,
+        trust: Arc<TrustStore>,
+        events: EventSink,
+    ) -> Self {
+        let queue = Queue::restore(store::load_json(&path));
         let inner = Arc::new(Inner {
-            queue: Mutex::default(),
+            path,
+            saving: Mutex::default(),
+            queue: Mutex::new(queue),
             pool: Mutex::default(),
             wake: Notify::new(),
             settings,
@@ -183,11 +283,21 @@ impl TransferManager {
         // the last handle.
         let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
+            let mut next_save = Instant::now() + SAVE_INTERVAL;
             loop {
                 let Some(inner) = weak.upgrade() else { break };
                 inner.schedule();
                 inner.report();
                 inner.reap_idle_connections();
+                if Instant::now() >= next_save && inner.lock().dirty {
+                    let begin = Instant::now();
+                    let saver = inner.clone();
+                    // Writing to the disk would block other tasks.
+                    let _ = tokio::task::spawn_blocking(move || saver.save()).await;
+                    // Huge queues are saved less often, so that saving never
+                    // takes more than a twentieth of the time.
+                    next_save = Instant::now() + SAVE_INTERVAL.max(begin.elapsed() * 20);
+                }
                 // Wake up early if there is something new to do.
                 let _ = tokio::time::timeout(TICK, inner.wake.notified()).await;
             }
@@ -212,21 +322,19 @@ impl TransferManager {
         target_folder: String,
         policy: ConflictPolicy,
     ) {
-        let inner = self.0.clone();
-        tokio::spawn(async move {
-            let label = connection.label.clone();
-            let result = match direction {
-                Direction::Download => {
-                    inner.scan_remote(connection, sources, target_folder.into(), policy).await
-                }
-                Direction::Upload => {
-                    inner.scan_local(connection, sources, target_folder, policy).await
-                }
-            };
-            if let Err(error) = result {
-                inner.events.log(LogLevel::Error, &label, "scanFailed", &[&error.detail]);
+        let scan = {
+            let mut queue = self.0.lock();
+            queue.next_scan += 1;
+            Scan {
+                id: queue.next_scan,
+                connection,
+                direction,
+                sources,
+                target: target_folder,
+                policy,
             }
-        });
+        };
+        self.0.start_scan(scan);
     }
 
     /// Stops the given items; their partial files are kept.
@@ -241,9 +349,38 @@ impl TransferManager {
         });
     }
 
-    /// Continues paused items and repeats failed ones.
+    /// Continues paused items and repeats failed ones. Items of locked
+    /// connections stay as they are, see [`Self::locked`].
     pub fn resume(&self, ids: &[u64]) {
-        self.0.update(ids, |entry| {
+        let mut open = Vec::new();
+        let mut scans = Vec::new();
+        {
+            let mut queue = self.0.lock();
+            for id in ids {
+                let Some(entry) = queue.entries.get(id) else { continue };
+                if queue.locked.contains(&entry.connection.key) {
+                    continue;
+                }
+                if let Some(scan) = &entry.scan {
+                    scans.push((*id, scan.clone()));
+                } else {
+                    open.push(*id);
+                }
+            }
+            // The items for the files take the place of the folder.
+            let started: HashSet<_> = scans.iter().map(|(id, _)| *id).collect();
+            if !started.is_empty() {
+                queue.entries.retain(|id, _| !started.contains(id));
+            }
+        }
+        if !scans.is_empty() {
+            let ids = scans.iter().map(|(id, _)| *id).collect();
+            self.0.events.send(CoreEvent::TransfersRemoved(ids));
+            for (_, scan) in scans {
+                self.0.start_scan(scan);
+            }
+        }
+        self.0.update(&open, |entry| {
             let stopped = matches!(entry.item.state, TransferState::Paused | TransferState::Failed);
             if stopped {
                 entry.item.state = TransferState::Pending;
@@ -268,12 +405,288 @@ impl TransferManager {
                 }
                 keep
             });
+            queue.dirty = true;
         }
         self.0.events.send(CoreEvent::TransfersRemoved(ids.to_vec()));
+    }
+
+    /// Locked connections needed by the given items.
+    pub fn locked(&self, ids: &[u64]) -> Vec<LockedConnection> {
+        let queue = self.0.lock();
+        let mut found = IndexMap::new();
+        for id in ids {
+            let Some(Entry { connection, .. }) = queue.entries.get(id) else { continue };
+            if queue.locked.contains(&connection.key) && !found.contains_key(&connection.key) {
+                let locked = LockedConnection {
+                    key: connection.key.clone(),
+                    label: connection.label.clone(),
+                    host: connection.params.host.clone(),
+                    username: connection.params.username.clone(),
+                };
+                found.insert(connection.key.clone(), locked);
+            }
+        }
+        found.into_values().collect()
+    }
+
+    /// A locked connection by its key.
+    pub fn locked_connection(&self, key: &str) -> Option<Connection> {
+        let queue = self.0.lock();
+        let entry = queue.entries.values().find(|entry| entry.connection.key == key);
+        entry.filter(|_| queue.locked.contains(key)).map(|entry| entry.connection.clone())
+    }
+
+    /// Supplies the password for all locked connections to the same account.
+    ///
+    /// `params` must have been used for a successful connection. Otherwise a
+    /// wrong password would let every single item fail and could even lock the
+    /// account on the server.
+    pub fn unlock(&self, params: &ConnectParams) {
+        let mut queue = self.0.lock();
+        let queue = &mut *queue;
+        for entry in queue.entries.values_mut() {
+            let known = &entry.connection.params;
+            let same_account = known.protocol == params.protocol
+                && known.host.eq_ignore_ascii_case(&params.host)
+                && known.port == params.port
+                && known.username == params.username
+                && known.key_file == params.key_file;
+            if !same_account || !queue.locked.contains(&entry.connection.key) {
+                continue;
+            }
+            let mut unlocked = ConnectParams::clone(known);
+            unlocked.password.clone_from(&params.password);
+            entry.connection.params = Arc::new(unlocked);
+            if let Some(scan) = &mut entry.scan {
+                scan.connection = entry.connection.clone();
+            }
+        }
+        // Done afterwards, because many entries share a key.
+        let entries = &queue.entries;
+        queue.locked.retain(|key| {
+            let mut entries = entries.values().filter(|entry| entry.connection.key == *key);
+            entries.any(|entry| entry.connection.params.password.is_empty())
+        });
+    }
+
+    /// Saves the queue immediately. Called when the program ends.
+    pub fn save(&self) {
+        self.0.save();
+    }
+}
+
+impl Queue {
+    /// Converts the content of the queue file.
+    fn restore(saved: SavedQueue) -> Self {
+        let mut queue =
+            Self { next_id: saved.next_id, next_scan: saved.next_scan, ..Self::default() };
+        let connections: Vec<_> = saved
+            .connections
+            .into_iter()
+            .map(|SavedConnection { key, label, mut params, site_id, needs_password }| {
+                if needs_password {
+                    queue.locked.insert(key.clone());
+                } else if params.username == "anonymous" {
+                    params.password = ANONYMOUS_PASSWORD.to_owned();
+                }
+                Connection { key, label, params: Arc::new(params), site_id }
+            })
+            .collect();
+        for saved in saved.entries {
+            // Only wrong if somebody has edited the file.
+            let Some(connection) = connections.get(saved.connection) else { continue };
+            let mut item = saved.item;
+            // Like downloads, transfers do not start by themselves.
+            if matches!(item.state, TransferState::Pending | TransferState::Running) {
+                item.state = TransferState::Paused;
+            }
+            item.speed = 0;
+            let scan = saved.scan.map(|(sources, target)| Scan {
+                id: saved.scan_id,
+                connection: connection.clone(),
+                direction: item.direction,
+                sources,
+                target,
+                policy: saved.policy,
+            });
+            let progress = Arc::new(AtomicU64::new(item.transferred));
+            let entry = Entry {
+                connection: connection.clone(),
+                policy: saved.policy,
+                source_modified: saved.source_modified,
+                cancel: CancellationToken::new(),
+                progress,
+                meter: SpeedMeter::default(),
+                busy: false,
+                started: saved.started,
+                attempts: 0,
+                scan_id: saved.scan_id,
+                source_path: saved.source_path,
+                scan,
+                item,
+            };
+            queue.next_id = queue.next_id.max(entry.item.id);
+            queue.entries.insert(entry.item.id, entry);
+        }
+        queue
+    }
+
+    /// Creates the content of the queue file.
+    fn snapshot(&self) -> SavedQueue {
+        let mut saved = SavedQueue {
+            next_id: self.next_id,
+            next_scan: self.next_scan,
+            ..SavedQueue::default()
+        };
+        let mut indices = HashMap::new();
+        let mut connection_index = |connection: &Connection, saved: &mut SavedQueue| {
+            *indices.entry(connection.key.clone()).or_insert_with(|| {
+                let params = &connection.params;
+                saved.connections.push(SavedConnection {
+                    key: connection.key.clone(),
+                    label: connection.label.clone(),
+                    params: ConnectParams::clone(params),
+                    site_id: connection.site_id.clone(),
+                    needs_password: self.locked.contains(&connection.key)
+                        || !matches!(params.password.as_str(), "" | ANONYMOUS_PASSWORD),
+                });
+                saved.connections.len() - 1
+            })
+        };
+        // Completed items are only kept as long as their folder is not read
+        // completely, because a repeated scan has to skip them.
+        let waiting = self.entries.values().filter_map(|entry| entry.scan.as_ref());
+        let open_scans: HashSet<_> =
+            waiting.map(|scan| scan.id).chain(self.scans.keys().copied()).collect();
+        for entry in self.entries.values() {
+            let finished =
+                matches!(entry.item.state, TransferState::Completed | TransferState::Skipped);
+            if finished && !open_scans.contains(&entry.scan_id) {
+                continue;
+            }
+            let mut item = entry.item.clone();
+            item.transferred = entry.progress.load(Ordering::Relaxed);
+            let connection = connection_index(&entry.connection, &mut saved);
+            saved.entries.push(SavedEntry {
+                item,
+                connection,
+                policy: entry.policy,
+                source_modified: entry.source_modified,
+                started: entry.started,
+                scan_id: entry.scan_id,
+                source_path: entry.source_path.clone(),
+                scan: entry.scan.as_ref().map(|scan| (scan.sources.clone(), scan.target.clone())),
+            });
+        }
+        // Folders being read right now have no item yet.
+        for scan in self.scans.values() {
+            saved.next_id += 1;
+            let entry = scan.placeholder(saved.next_id, TransferState::Paused, None);
+            let connection = connection_index(&scan.connection, &mut saved);
+            saved.entries.push(SavedEntry {
+                item: entry.item,
+                connection,
+                policy: scan.policy,
+                source_modified: None,
+                started: false,
+                scan_id: scan.id,
+                source_path: entry.source_path,
+                scan: Some((scan.sources.clone(), scan.target.clone())),
+            });
+        }
+        saved
+    }
+}
+
+impl Scan {
+    /// Creates the item that represents this scan until it can be repeated.
+    fn placeholder(&self, id: u64, state: TransferState, error: Option<Error>) -> Entry {
+        let is_folder = |source: &&Source| source.kind != EntryKind::File;
+        let source = self.sources.iter().find(is_folder).or(self.sources.first());
+        let (path, name) =
+            source.map(|source| (source.path.clone(), source.name.as_str())).unwrap_or_default();
+        let (local_path, remote_path) = match self.direction {
+            Direction::Download => {
+                let local = Path::new(&self.target).join(names::sanitize_component(name));
+                (local, path.clone())
+            }
+            Direction::Upload => (PathBuf::from(&path), names::remote_join(&self.target, name)),
+        };
+        Entry {
+            item: TransferItem {
+                id,
+                connection: self.connection.label.clone(),
+                direction: self.direction,
+                local_path,
+                remote_path,
+                size: None,
+                transferred: 0,
+                speed: 0,
+                state,
+                error,
+            },
+            connection: self.connection.clone(),
+            policy: self.policy,
+            source_modified: None,
+            cancel: CancellationToken::new(),
+            progress: Arc::default(),
+            meter: SpeedMeter::default(),
+            busy: false,
+            started: false,
+            attempts: 0,
+            scan_id: self.id,
+            source_path: path,
+            scan: Some(self.clone()),
+        }
     }
 }
 
 impl Inner {
+    /// Writes the queue to the disk.
+    fn save(&self) {
+        let _guard = self.saving.lock().unwrap();
+        let saved = {
+            let mut queue = self.lock();
+            queue.dirty = false;
+            queue.snapshot()
+        };
+        if let Err(error) = store::save_json(&self.path, &saved) {
+            log::error!("cannot save the transfer queue: {error}");
+        }
+    }
+
+    /// Reads folders in the background.
+    fn start_scan(self: &Arc<Self>, scan: Scan) {
+        // Files that an earlier, interrupted attempt has added already.
+        let known: HashSet<String> = {
+            let mut queue = self.lock();
+            queue.scans.insert(scan.id, scan.clone());
+            queue.dirty = true;
+            let entries = queue.entries.values().filter(|entry| entry.scan_id == scan.id);
+            entries.map(|entry| entry.source_path.clone()).collect()
+        };
+        let inner = self.clone();
+        tokio::spawn(async move {
+            let result = match scan.direction {
+                Direction::Download => inner.scan_remote(&scan, &known).await,
+                Direction::Upload => inner.scan_local(&scan, &known).await,
+            };
+            let mut queue = inner.lock();
+            queue.scans.remove(&scan.id);
+            queue.dirty = true;
+            if let Err(error) = result {
+                let label = &scan.connection.label;
+                inner.events.log(LogLevel::Error, label, "scanFailed", &[&error.detail]);
+                // Keep an item, so that the user can repeat the attempt.
+                queue.next_id += 1;
+                let id = queue.next_id;
+                let entry = scan.placeholder(id, TransferState::Failed, Some(error));
+                queue.entries.insert(id, entry);
+                queue.changed.insert(id);
+            }
+        });
+    }
+
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap()
     }
@@ -288,6 +701,7 @@ impl Inner {
                 queue.ready.push_back(*id);
             }
             queue.changed.insert(*id);
+            queue.dirty = true;
         }
     }
 
@@ -362,6 +776,7 @@ impl Inner {
         let mut queue = self.lock();
         queue.busy -= 1;
         queue.changed.insert(id);
+        queue.dirty = true;
         if let Some(entry) = queue.entries.get_mut(&id) {
             entry.busy = false;
             let label = entry.connection.label.clone();
@@ -490,25 +905,29 @@ impl Inner {
     }
 
     /// Appends scanned files to the queue.
-    fn add_files(
-        &self,
-        connection: &Connection,
-        direction: Direction,
-        policy: ConflictPolicy,
-        files: Vec<ScannedFile>,
-    ) {
+    ///
+    /// `known` contains the source paths that are in the queue already.
+    fn add_files(&self, scan: &Scan, known: &HashSet<String>, files: Vec<ScannedFile>) {
+        let Scan { connection, direction, policy, .. } = scan;
         if files.is_empty() {
             return;
         }
         let mut queue = self.lock();
         for file in files {
+            let source_path = match direction {
+                Direction::Download => file.remote.clone(),
+                Direction::Upload => file.local.to_string_lossy().into_owned(),
+            };
+            if known.contains(&source_path) {
+                continue;
+            }
             queue.next_id += 1;
             let id = queue.next_id;
             let entry = Entry {
                 item: TransferItem {
                     id,
                     connection: connection.label.clone(),
-                    direction,
+                    direction: *direction,
                     local_path: file.local,
                     remote_path: file.remote,
                     size: file.facts.size,
@@ -518,7 +937,7 @@ impl Inner {
                     error: None,
                 },
                 connection: connection.clone(),
-                policy,
+                policy: *policy,
                 source_modified: file.facts.modified,
                 cancel: CancellationToken::new(),
                 progress: Arc::default(),
@@ -526,28 +945,27 @@ impl Inner {
                 busy: false,
                 started: false,
                 attempts: 0,
+                scan_id: scan.id,
+                source_path,
+                scan: None,
             };
             queue.entries.insert(id, entry);
             queue.ready.push_back(id);
             queue.changed.insert(id);
         }
+        queue.dirty = true;
         drop(queue);
         self.wake.notify_one();
     }
 
     /// Expands remote sources into files and creates the local folders.
-    async fn scan_remote(
-        &self,
-        connection: Connection,
-        sources: Vec<Source>,
-        target: PathBuf,
-        policy: ConflictPolicy,
-    ) -> Result<()> {
+    async fn scan_remote(&self, scan: &Scan, known: &HashSet<String>) -> Result<()> {
+        let connection = &scan.connection;
         let mut files = Vec::new();
         let mut folders = Vec::new();
-        for source in sources {
+        for source in scan.sources.iter().cloned() {
             // Names come from the server, see the `names` module.
-            let local = target.join(names::sanitize_component(&source.name));
+            let local = Path::new(&scan.target).join(names::sanitize_component(&source.name));
             match source.kind {
                 EntryKind::Directory | EntryKind::DirectoryLink => {
                     folders.push((source.path, local));
@@ -560,12 +978,12 @@ impl Inner {
                 EntryKind::Other => {}
             }
         }
-        self.add_files(&connection, Direction::Download, policy, std::mem::take(&mut files));
+        self.add_files(scan, known, std::mem::take(&mut files));
         if folders.is_empty() {
             return Ok(());
         }
 
-        let mut client = self.checkout(&connection).await?;
+        let mut client = self.checkout(connection).await?;
         while let Some((remote, local)) = folders.pop() {
             fs::create_dir_all(&local).await?;
             let entries = match client.list(&remote).await {
@@ -595,27 +1013,22 @@ impl Inner {
             }
             if files.len() >= SCAN_BATCH {
                 let batch = std::mem::take(&mut files);
-                self.add_files(&connection, Direction::Download, policy, batch);
+                self.add_files(scan, known, batch);
             }
         }
-        self.add_files(&connection, Direction::Download, policy, files);
-        self.checkin(connection.key, client);
+        self.add_files(scan, known, files);
+        self.checkin(connection.key.clone(), client);
         Ok(())
     }
 
     /// Expands local sources into files and creates the remote folders.
-    async fn scan_local(
-        &self,
-        connection: Connection,
-        sources: Vec<Source>,
-        target: String,
-        policy: ConflictPolicy,
-    ) -> Result<()> {
+    async fn scan_local(&self, scan: &Scan, known: &HashSet<String>) -> Result<()> {
+        let connection = &scan.connection;
         let mut files = Vec::new();
         let mut folders = Vec::new();
-        for source in sources {
+        for source in &scan.sources {
             let local = PathBuf::from(&source.path);
-            let remote = names::remote_join(&target, &source.name);
+            let remote = names::remote_join(&scan.target, &source.name);
             // Drag and drop from the desktop only provides a path, so the kind
             // is always determined here.
             let metadata = fs::metadata(&local).await?;
@@ -625,12 +1038,12 @@ impl Inner {
                 files.push(ScannedFile { local, remote, facts: local_facts(&metadata) });
             }
         }
-        self.add_files(&connection, Direction::Upload, policy, std::mem::take(&mut files));
+        self.add_files(scan, known, std::mem::take(&mut files));
         if folders.is_empty() {
             return Ok(());
         }
 
-        let mut client = self.checkout(&connection).await?;
+        let mut client = self.checkout(connection).await?;
         while let Some((local, remote)) = folders.pop() {
             client.create_dir_all(&remote).await?;
             let mut entries = fs::read_dir(&local).await?;
@@ -655,11 +1068,11 @@ impl Inner {
             }
             if files.len() >= SCAN_BATCH {
                 let batch = std::mem::take(&mut files);
-                self.add_files(&connection, Direction::Upload, policy, batch);
+                self.add_files(scan, known, batch);
             }
         }
-        self.add_files(&connection, Direction::Upload, policy, files);
-        self.checkin(connection.key, client);
+        self.add_files(scan, known, files);
+        self.checkin(connection.key.clone(), client);
         Ok(())
     }
 
@@ -672,6 +1085,7 @@ impl Inner {
             entry.item.local_path.clone_from(&item.local_path);
             entry.item.remote_path.clone_from(&item.remote_path);
             entry.item.size = item.size;
+            queue.dirty = true;
         }
     }
 }
@@ -829,5 +1243,82 @@ impl Job<'_> {
             }
         }
         Err(Error::new(ErrorCode::AlreadyExists, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection(username: &str, password: &str) -> Connection {
+        let params = ConnectParams {
+            host: "example.org".into(),
+            username: username.into(),
+            password: password.into(),
+            ..Default::default()
+        };
+        let key = username.to_owned();
+        Connection { key, label: "Test".into(), params: Arc::new(params), site_id: None }
+    }
+
+    fn scan(id: u64, connection: Connection) -> Scan {
+        let source = Source {
+            path: "/remote/folder".into(),
+            name: "folder".into(),
+            kind: EntryKind::Directory,
+            size: None,
+            modified: None,
+        };
+        Scan {
+            id,
+            connection,
+            direction: Direction::Download,
+            sources: vec![source],
+            target: "/local".into(),
+            policy: ConflictPolicy::Rename,
+        }
+    }
+
+    /// Writes the queue as JSON and reads it again, like a restart does.
+    fn restart(queue: &Queue) -> (String, Queue) {
+        let json = serde_json::to_string(&queue.snapshot()).unwrap();
+        let queue = Queue::restore(serde_json::from_str(&json).unwrap());
+        (json, queue)
+    }
+
+    #[test]
+    fn unfinished_scans_survive_a_restart() {
+        let mut queue = Queue::default();
+        queue.scans.insert(7, scan(7, connection("user", "top-secret")));
+        // Finished items stay while their folder is being read, others do not.
+        for (id, scan_id) in [(1, 7), (2, 8)] {
+            let mut entry = scan(scan_id, connection("user", "top-secret")).placeholder(
+                id,
+                TransferState::Completed,
+                None,
+            );
+            entry.scan = None;
+            queue.entries.insert(id, entry);
+        }
+        queue.next_id = 2;
+
+        let (json, queue) = restart(&queue);
+        assert!(!json.contains("top-secret"));
+        let items: Vec<_> = queue.entries.values().map(|e| (e.item.id, e.item.state)).collect();
+        assert_eq!(items, [(1, TransferState::Completed), (3, TransferState::Paused)]);
+        assert!(queue.locked.contains("user"));
+        let restored = queue.entries[&3].scan.as_ref().unwrap();
+        assert_eq!((restored.id, restored.sources.len()), (7, 1));
+        // Another restart without unlocking must not forget the lock.
+        assert!(restart(&queue).1.locked.contains("user"));
+    }
+
+    #[test]
+    fn anonymous_connections_need_no_password() {
+        let mut queue = Queue::default();
+        queue.scans.insert(1, scan(1, connection("anonymous", ANONYMOUS_PASSWORD)));
+        let (_, queue) = restart(&queue);
+        assert!(queue.locked.is_empty());
+        assert_eq!(queue.entries[0].connection.params.password, ANONYMOUS_PASSWORD);
     }
 }

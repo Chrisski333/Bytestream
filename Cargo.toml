@@ -12,12 +12,15 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 repository = "https://github.com/chrisski333/bytestream"
+# The licence text is in the file LICENSE.
+license = "GPL-3.0-only"
 publish = false
 
 # Versions shared by both crates are declared once so they can never diverge.
 [workspace.dependencies]
 bytestream-core = { path = "crates/bytestream-core" }
 log = "0.4.35"
+futures-util = "0.3.34"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.55", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
