@@ -51,6 +51,10 @@ jobs:
       # Root, because the tests read the key created by the script.
       - run: cargo test -p bytestream-core --locked --no-run
       - run: sudo -E env "PATH=$PATH" cargo test -p bytestream-core --locked --test servers -- --ignored
+      # The message of the client rarely tells why the server gave up.
+      - name: Show the log of the FTP server
+        if: failure()
+        run: sudo tail -n 80 /tmp/bytestream-test-servers/ftp_server.log
 
   build:
     strategy:
