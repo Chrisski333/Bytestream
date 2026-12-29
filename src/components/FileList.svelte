@@ -218,12 +218,13 @@
     <div style:height="{sorted.length * ROW}px" class="space">
       {#each visible as entry, offset (entry.name)}
         {const index = $derived(first + offset)}
-        <!-- The keyboard is handled by the surrounding element. -->
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- The keyboard is handled by the surrounding element. Rows must not be
+             focusable: they are removed while scrolling or changing the folder and
+             would take the focus with them. -->
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
         <div
           class={['row', { selected: names.has(entry.name), cursor: index === cursor }]}
           role="row"
-          tabindex="-1"
           aria-rowindex={index + 1}
           aria-selected={names.has(entry.name)}
           style:top="{index * ROW}px"
