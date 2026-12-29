@@ -1,0 +1,30 @@
+# Build output
+/target/
+/dist/
+/node_modules/
+/src-tauri/gen/
+
+# Editors and operating systems
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Never publish credentials or personal data: this repository is public.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_*
+known_hosts
+sites.json
+trust.json
+downloads.json
+mirrors.json
+settings.json
+*.log
+/downloads/
+.bytestream-mirror/

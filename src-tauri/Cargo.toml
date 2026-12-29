@@ -1,0 +1,42 @@
+[package]
+name = "bytestream"
+description = "AUTEVICO Bytestream – FTP client, download manager and website copier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+default-run = "bytestream"
+
+[lib]
+# The suffix avoids a name clash between library and program on Windows, see
+# https://github.com/rust-lang/cargo/issues/8519
+name = "bytestream_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dependencies]
+bytestream-core.workspace = true
+log.workspace = true
+serde.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+tokio-util = "0.7.20"
+tauri = "2.13"
+tauri-plugin-dialog = "2.9"
+tauri-plugin-log = "2.10"
+tauri-plugin-opener = "2.7"
+# Passwords are kept in the credential store of the operating system.
+keyring = "4.2"
+# Deleted local files go to the recycle bin.
+trash = "5.4"
+
+# These plugins only exist for desktop systems.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2.5"
+tauri-plugin-window-state = "2.5"
+
+[lints.rust]
+unsafe_code = "forbid"

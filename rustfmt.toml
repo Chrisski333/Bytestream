@@ -1,0 +1,2 @@
+# Slightly wider use of the available line length than the default.
+use_small_heuristics = "Max"
