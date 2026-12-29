@@ -61,6 +61,9 @@ authorizer.add_user("bstest", "bytestream-test", sys.argv[1], perm="elradfmwMT")
 FTPHandler.authorizer = authorizer
 FTPServer(("127.0.0.1", 2122), FTPHandler).serve_forever()
 PYTHON
+# pyftpdlib returns to its start folder after some commands and drops the client
+# if it may not enter it. The checkout can be inaccessible for "bstest".
+cd "$dir/ftp"
 setpriv --reuid=bstest --regid=bstest --clear-groups \
   python3 "$dir/ftp_server.py" "$dir/ftp" >"$dir/ftp_server.log" 2>&1 &
 
