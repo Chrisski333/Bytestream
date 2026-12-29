@@ -1,0 +1,313 @@
+/*
+ * Global styles: colours, form controls and a few layout helpers.
+ * Everything specific to one component lives in that component.
+ */
+
+:root {
+  color-scheme: light;
+  --bg: #eef2f2;
+  --panel: #ffffff;
+  --sunken: #f6f8f8;
+  --line: #d3dcdd;
+  --text: #14262b;
+  --muted: #56686d;
+  --accent: #17616b;
+  --accent-hover: #104c54;
+  --on-accent: #ffffff;
+  /* Selection and hover backgrounds */
+  --tint: #d9e9ea;
+  --hover: #edf3f3;
+  /* Amber is reserved for moving data. */
+  --flow: #d8920f;
+  --ok: #2b7a4b;
+  --danger: #b0322a;
+  --shadow: 0 8px 28px rgb(10 40 48 / 0.2);
+  --mono: ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace;
+}
+
+/* Dark colours apply if the system or the user asks for them. The values are
+   listed twice because CSS cannot combine a media query with a selector. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --bg: #0e181b;
+    --panel: #15232a;
+    --sunken: #111d22;
+    --line: #2a3d44;
+    --text: #e2ebec;
+    --muted: #93a7ac;
+    --accent: #4fb0bb;
+    --accent-hover: #6fc3cc;
+    --on-accent: #06181c;
+    --tint: #1f424a;
+    --hover: #1a2d34;
+    --flow: #f0b03c;
+    --ok: #69bf8a;
+    --danger: #ef8379;
+    --shadow: 0 8px 28px rgb(0 0 0 / 0.5);
+  }
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0e181b;
+  --panel: #15232a;
+  --sunken: #111d22;
+  --line: #2a3d44;
+  --text: #e2ebec;
+  --muted: #93a7ac;
+  --accent: #4fb0bb;
+  --accent-hover: #6fc3cc;
+  --on-accent: #06181c;
+  --tint: #1f424a;
+  --hover: #1a2d34;
+  --flow: #f0b03c;
+  --ok: #69bf8a;
+  --danger: #ef8379;
+  --shadow: 0 8px 28px rgb(0 0 0 / 0.5);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  /* The font of the operating system makes the program feel native. */
+  font:
+    13px/1.45 system-ui,
+    'Segoe UI Variable Text',
+    'Segoe UI',
+    sans-serif;
+  /* This is a program, not a document: text is only selectable where useful. */
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: hidden;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+h1 {
+  font-size: 20px;
+  font-weight: 650;
+}
+h2 {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* --- Form controls ---------------------------------------------------------- */
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  white-space: nowrap;
+  cursor: default;
+}
+button:hover:not(:disabled) {
+  background: var(--hover);
+}
+button:disabled {
+  opacity: 0.45;
+}
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+button.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+button.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+/* Buttons consisting of an icon only */
+button.icon {
+  width: 28px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+button.icon:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+input:not([type='checkbox']),
+select,
+textarea {
+  width: 100%;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  user-select: text;
+  -webkit-user-select: text;
+}
+/* GTK draws its own, taller selection lists. This makes them equal everywhere:
+   the two gradients form the arrow. */
+select {
+  appearance: none;
+  padding-right: 24px;
+  text-overflow: ellipsis;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(-45deg, transparent 50%, var(--muted) 50%);
+  background-position:
+    right 13px center,
+    right 8px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+textarea {
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+input::placeholder {
+  color: var(--muted);
+}
+input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+/* Label above a control */
+.field {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.field > span:first-child {
+  color: var(--muted);
+  font-size: 12px;
+}
+/* Checkbox with its label */
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* Control with an attached button */
+.with-button {
+  display: flex;
+  gap: 6px;
+}
+.columns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.numeric {
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Views with a heading and a list of cards --------------------------------- */
+
+.page {
+  height: 100%;
+  overflow: auto;
+  padding: 20px 24px;
+}
+.page > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.page > header h1 {
+  margin-right: auto;
+}
+.card {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.card + .card {
+  margin-top: 8px;
+}
+.placeholder {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  min-height: 60%;
+  padding: 24px;
+  color: var(--muted);
+  text-align: center;
+}
+.placeholder h2 {
+  color: var(--text);
+}
+.placeholder p {
+  max-width: 46ch;
+}
+.placeholder button {
+  color: var(--text);
+}
+.placeholder button.primary {
+  color: var(--on-accent);
+}
+.error-text {
+  color: var(--danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
