@@ -172,8 +172,22 @@ pub async fn remote_list(
     path: String,
 ) -> Result<Vec<FileEntry>> {
     let session = engine.sessions.get(&session)?;
-    let mut client = session.client(&engine).await?;
-    client.remote.list(&path).await
+    // The lock is released at the end of the block, so that the second attempt
+    // below can take it again.
+    let result = {
+        let mut client = session.client(&engine).await?;
+        client.remote.list(&path).await
+    };
+    match result {
+        // Servers and firewalls occasionally cut a connection. Reading a folder
+        // changes nothing and can be repeated safely, which is not true for the
+        // other commands. `client` connects again if the connection is broken.
+        Err(error) if error.is_transient() => {
+            let mut client = session.client(&engine).await?;
+            client.remote.list(&path).await
+        }
+        result => result,
+    }
 }
 
 #[tauri::command]

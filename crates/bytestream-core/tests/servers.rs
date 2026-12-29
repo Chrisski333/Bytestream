@@ -112,6 +112,8 @@ async fn wrong_password_and_key_login() {
 async fn file_operations() {
     let trust = TrustStore::in_memory();
     for params in servers() {
+        // Only shown if the test fails; tells which server was involved.
+        println!("testing {:?} on port {}", params.protocol, params.port);
         let mut client = connect(&params, &trust).await;
         let folder = test_folder(&mut client, "operations").await;
         let limiter = RateLimiter::new(0);
